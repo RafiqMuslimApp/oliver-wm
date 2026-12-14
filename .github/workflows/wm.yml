@@ -1,0 +1,84 @@
+name: watermark
+on:
+  push:
+    paths:
+      - 'job.json'
+  workflow_dispatch:
+    inputs:
+      video_url:
+        required: false
+      job_id:
+        required: false
+      text:
+        required: false
+
+jobs:
+  wm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read job
+        id: j
+        run: |
+          if [ -f job.json ]; then
+            echo "url=$(jq -r '.video_url' job.json)" >> "$GITHUB_OUTPUT"
+            echo "jid=$(jq -r '.job_id' job.json)" >> "$GITHUB_OUTPUT"
+            echo "txt=$(jq -r '.text // "OLIVER"' job.json)" >> "$GITHUB_OUTPUT"
+            echo "mode=$(jq -r '.mode // "watermark"' job.json)" >> "$GITHUB_OUTPUT"
+            echo "corner=$(jq -r '.corner // "br"' job.json)" >> "$GITHUB_OUTPUT"
+          else
+            echo "url=${{ inputs.video_url }}" >> "$GITHUB_OUTPUT"
+            echo "jid=${{ inputs.job_id }}" >> "$GITHUB_OUTPUT"
+            echo "txt=${{ inputs.text }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -1
+      - name: Download
+        run: |
+          curl -sSL --max-time 240 -A 'Mozilla/5.0' "${{ steps.j.outputs.url }}" -o in.mp4
+          ls -l in.mp4
+      - name: Remove (delogo)
+        if: ${{ steps.j.outputs.mode == 'delogo' }}
+        run: |
+          W=$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 in.mp4)
+          H=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 in.mp4)
+          BW=$((W*32/100)); BH=$((H*16/100)); M=$((W*1/100))
+          case "${{ steps.j.outputs.corner }}" in
+            br) X=$((W-BW-M)); Y=$((H-BH-M));;
+            bl) X=$M; Y=$((H-BH-M));;
+            tr) X=$((W-BW-M)); Y=$M;;
+            tl) X=$M; Y=$M;;
+            *)  X=$((W-BW-M)); Y=$((H-BH-M));;
+          esac
+          echo "box $X $Y $BW $BH on ${W}x${H}"
+          ffmpeg -y -v error -i in.mp4 -vf "delogo=x=$X:y=$Y:w=$BW:h=$BH" \
+            -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a copy -movflags +faststart "out-${{ steps.j.outputs.jid }}.mp4"
+          ls -l out-*.mp4
+      - name: Remove (track moving mark)
+        if: ${{ steps.j.outputs.mode == 'track' }}
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check opencv-python-headless numpy
+          python3 track.py --in in.mp4 --out "out-${{ steps.j.outputs.jid }}.mp4" --templates templates --corner "${{ steps.j.outputs.corner }}"
+          ls -l out-*.mp4
+      - name: Watermark
+        if: ${{ steps.j.outputs.mode != 'delogo' && steps.j.outputs.mode != 'track' }}
+        run: |
+          ffmpeg -y -v error -i in.mp4 \
+            -vf "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='${{ steps.j.outputs.txt }}':fontcolor=white@0.65:fontsize=h/18:x=w-tw-w/50:y=h-th-h/40:shadowcolor=black@0.5:shadowx=2:shadowy=2" \
+            -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "out-${{ steps.j.outputs.jid }}.mp4"
+          ls -l out-*.mp4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "wm-${{ steps.j.outputs.jid }}" out-*.mp4 \
+            --repo "${{ github.repository }}" --title "wm" --notes "auto" || true
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wm-${{ steps.j.outputs.jid }}
+          path: out-*.mp4
+          retention-days: 1

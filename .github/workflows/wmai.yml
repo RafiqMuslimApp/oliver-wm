@@ -1,0 +1,42 @@
+name: wmai-test
+on:
+  push:
+    paths:
+      - 'ai.json'
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          pip install -q ghost-remover 2>&1 | tail -5
+          python -c "import ghost_remover, inspect; print('pkg ok', ghost_remover.__file__)" || true
+          ghost-remover --help 2>&1 | head -40 || true
+          python -c "import importlib.metadata as m; print(m.version('ghost-remover'))" || true
+      - name: Help
+        run: |
+          ghost-remover remove --help 2>&1 | head -60 || true
+      - name: Try
+        run: |
+          curl -sSL -o in.mp4 "https://raw.githubusercontent.com/RafiqMuslimApp/oliver-wm/main/moving.mp4"
+          ls -l in.mp4
+          python - <<'PY'
+          import subprocess, glob, os
+          # discover CLI entrypoints
+          for name in ["ghost-remover","ghost_remover","apex"]:
+              try:
+                  r = subprocess.run([name,"--help"],capture_output=True,text=True,timeout=120)
+                  print("==",name,r.returncode); print(r.stdout[:1500]); print(r.stderr[:500])
+              except Exception as e:
+                  print("==",name,"ERR",e)
+          PY
+      - name: Env info
+        run: |
+          nvidia-smi || echo "no gpu"
+          python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())" || true
