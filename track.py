@@ -67,54 +67,55 @@ def best_template(templates, frames):
 
 
 def detect_static_overlay(frames, W, H):
-    """Find a persistent high-frequency overlay (platform logo/text) in edge bands."""
+    """Propose overlay boxes anywhere in the frame (any app, any size).
+
+    Uses the peak high-frequency response across sampled frames so a mark that
+    fades in and out is still caught, then filters by size/aspect/density and
+    rejects subtitle-like bands. Returns full-resolution (x0, y0, x1, y1) boxes.
+    """
     small = []
     for f in frames:
         g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
         small.append(cv2.resize(g, (480, int(H * 480 / W)), interpolation=cv2.INTER_AREA))
     sh, sw = small[0].shape
-    D = []
-    for g in small:
-        blur = cv2.medianBlur(g, 15)
-        D.append(g.astype(np.float32) - blur.astype(np.float32))
-    D = np.stack(D)
-    med = np.median(D, axis=0)
-    consistency = (np.abs(D - med[None]).mean(axis=0))
-    m = ((np.abs(med) > 12) & (consistency < 8)).astype(np.uint8)
-    # watermarks sit in a corner: only look inside the four corner boxes
-    bw, bh = int(sw * 0.34), int(sh * 0.20)
-    band = np.zeros((sh, sw), np.uint8)
-    band[sh - bh:, sw - bw:] = 1
-    band[sh - bh:, :bw] = 1
-    band[:bh, sw - bw:] = 1
-    band[:bh, :bw] = 1
-    m = m & band
+    kern = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+    # white top-hat isolates small bright overlays (logos, wordmarks) from backgrounds
+    peak = np.stack([cv2.morphologyEx(g, cv2.MORPH_TOPHAT, kern) for g in small]).max(axis=0)
+    m = (peak > 35).astype(np.uint8)
     m = cv2.dilate(m, np.ones((9, 9), np.uint8), iterations=1)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
-    best = None
-    min_w = max(8, int(sw * 0.045))
-    min_h = max(6, int(sh * 0.022))
+    k = W / 480.0
+    cands = []
     for i in range(1, n):
         area = int(st[i, 4])
-        if area < 20 or area > 0.08 * sw * sh:
-            continue
         x, y, w, h = int(st[i, 0]), int(st[i, 1]), int(st[i, 2]), int(st[i, 3])
-        if w < min_w or h < min_h or w > sw * 0.6:
+        if area < 40:
+            continue
+        if w > sw * 0.55 or h > sh * 0.30:
+            continue
+        if w < max(10, int(sw * 0.05)) or h < max(6, int(sh * 0.02)):
             continue
         density = area / float(w * h)
-        if density < 0.08:
+        if density < 0.10:
             continue
-        score = area * density
-        if best is None or score > best[0]:
-            best = (score, x, y, w, h)
-    if not best:
-        return None
-    _, x, y, w, h = best
-    k = W / 480.0
-    pad = 4
-    return (max(0, int(x * k) - pad), max(0, int(y * k) - pad),
-            min(W, int((x + w) * k) + pad), min(H, int((y + h) * k) + pad))
+        cx, cy = x + w / 2.0, y + h / 2.0
+        # subtitle band: wide, centred horizontally, lower-middle of the frame
+        if w > sw * 0.28 and abs(cx - sw / 2.0) < sw * 0.22 and sh * 0.45 < cy < sh * 0.92:
+            continue
+        edge = min(x, y, sw - (x + w), sh - (y + h)) / float(min(sw, sh))
+        edge_w = 1.0 + 2.0 * max(0.0, 1.0 - edge * 4.0)
+        cands.append((area * density * edge_w, x, y, w, h))
+    cands.sort(reverse=True)
+    boxes = []
+    for _, x, y, w, h in cands[:4]:
+        pad = 4
+        bx0, by0 = max(0, int(x * k) - pad), max(0, int(y * k) - pad)
+        bx1, by1 = min(W, int((x + w) * k) + pad), min(H, int((y + h) * k) + pad)
+        if any(not (bx1 < a or bx0 > c or by1 < b or by0 > d) for (a, b, c, d) in boxes):
+            continue
+        boxes.append((bx0, by0, bx1, by1))
+    return boxes
 
 
 def main():
@@ -131,7 +132,7 @@ def main():
     cap = cv2.VideoCapture(a.src)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     samples = []
-    for frac in (0.15, 0.5, 0.85):
+    for frac in (0.08, 0.2, 0.32, 0.44, 0.56, 0.68, 0.8, 0.92):
         idx = max(0, min(total - 1, int(total * frac)))
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, f = cap.read()
@@ -144,6 +145,16 @@ def main():
 
     t0 = time.time()
     n = 0
+    extra_boxes = detect_static_overlay(samples, W, H) if samples else []
+    static_mask = np.zeros((H, W), np.uint8)
+    for (a0, b0, a1, b1) in extra_boxes:
+        static_mask[b0:b1, a0:a1] = 255
+    if static_mask.any():
+        ys, xs = np.where(static_mask > 0)
+        sx0, sy0, sx1, sy1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+    else:
+        sx0 = sy0 = sx1 = sy1 = 0
+    static_sub = static_mask[sy0:sy1, sx0:sx1] if static_mask.any() else None
     if pick:
         score0, tpl, pos, path, scale = pick
         th, tw = tpl.shape[:2]
@@ -153,6 +164,9 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 break
+            if static_sub is not None:
+                patch = frame[sy0:sy1, sx0:sx1]
+                frame[sy0:sy1, sx0:sx1] = cv2.inpaint(patch, static_sub, 4, cv2.INPAINT_TELEA)
             sx, sy = max(0, last[0] - 90), max(0, last[1] - 60)
             ex, ey = min(W, last[0] + tw + 90), min(H, last[1] + th + 60)
             roi = frame[sy:ey, sx:ex]
@@ -185,16 +199,16 @@ def main():
             n += 1
         mode = 'track'
         meta = {'template': os.path.basename(path), 'scale': scale, 'sample_score': round(float(score0), 3),
-                'frames_with_mark': hits}
+                'frames_with_mark': hits, 'static_boxes': [list(b) for b in extra_boxes]}
     else:
-        box = detect_static_overlay(samples, W, H) if samples else None
-        if box:
-            x0, y0, x1, y1 = box
-        else:
+        boxes = extra_boxes
+        detected = bool(boxes)
+        if not boxes:
             x0, y0, bw, bh = corner_box(a.corner, W, H)
-            x1, y1 = x0 + bw, y0 + bh
+            boxes = [(x0, y0, x0 + bw, y0 + bh)]
         mask_full = np.zeros((H, W), np.uint8)
-        mask_full[y0:y1, x0:x1] = 255
+        for (x0, y0, x1, y1) in boxes:
+            mask_full[y0:y1, x0:x1] = 255
         while True:
             ok, frame = cap.read()
             if not ok:
@@ -202,8 +216,8 @@ def main():
             frame = cv2.inpaint(frame, mask_full, 5, cv2.INPAINT_TELEA)
             enc.stdin.write(frame.tobytes())
             n += 1
-        mode = 'auto-static' if box else 'static'
-        meta = {'box': [x0, y0, x1 - x0, y1 - y0]} if box else {'corner': a.corner, 'box': [x0, y0, x1 - x0, y1 - y0]}
+        mode = 'auto-static' if detected else 'static'
+        meta = {'boxes': [list(b) for b in boxes]}
     enc.stdin.close()
     rc = enc.wait()
     cap.release()
