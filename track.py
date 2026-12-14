@@ -164,7 +164,7 @@ def main():
             samples.append(f)
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-    pick = best_template(a.templates, samples) if samples else None
+    pick = None if a.app else (best_template(a.templates, samples) if samples else None)
     enc = open_writer(a.dst, a.src, W, H, fps, a.crf, a.preset)
 
     t0 = time.time()
@@ -233,11 +233,15 @@ def main():
         mask_full = np.zeros((H, W), np.uint8)
         for (x0, y0, x1, y1) in boxes:
             mask_full[y0:y1, x0:x1] = 255
+        ys, xs = np.where(mask_full > 0)
+        ux0, uy0, ux1, uy1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        sub = mask_full[uy0:uy1, ux0:ux1]
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
-            frame = cv2.inpaint(frame, mask_full, 5, cv2.INPAINT_TELEA)
+            region = frame[uy0:uy1, ux0:ux1]
+            frame[uy0:uy1, ux0:ux1] = cv2.inpaint(region, sub, 5, cv2.INPAINT_TELEA)
             enc.stdin.write(frame.tobytes())
             n += 1
         mode = ('app:' + a.app) if a.app else ('auto-static' if detected else 'static')
