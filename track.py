@@ -29,6 +29,29 @@ def open_writer(dst, src, W, H, fps, crf, preset):
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
+
+# per-app default watermark geometry: (corner, width fraction, height fraction)
+APP_BOX = {
+    'tiktok': ('br', 0.26, 0.16),      # logo + "TikTok" + @username, measured on a real export
+    'capcut': ('br', 0.20, 0.09),      # 18% x 7% per public dataset + padding
+    'instagram': ('bl', 0.34, 0.10),   # instagram.com/username line
+    'snapchat': ('bl', 0.32, 0.11),    # ghost logo + username
+    'inshot': ('br', 0.18, 0.08),      # small InShot badge
+}
+
+def app_box(name, W, H):
+    corner, fw, fh = APP_BOX.get(name, ('br', 0.26, 0.16))
+    bw, bh = int(W * fw), int(H * fh)
+    m = max(2, int(W * 0.008))
+    if corner == 'br':
+        return (W - bw - m, H - bh - m, W - m, H - m)
+    if corner == 'bl':
+        return (m, H - bh - m, bw + m, H - m)
+    if corner == 'tr':
+        return (W - bw - m, m, W - m, bh + m)
+    return (m, m, bw + m, bh + m)
+
+
 def corner_box(corner, W, H):
     bw, bh, m = int(W * 0.32), int(H * 0.16), int(W * 0.01)
     if corner == 'bl':
@@ -124,6 +147,7 @@ def main():
     ap.add_argument('--out', dest='dst', required=True)
     ap.add_argument('--templates', default='templates')
     ap.add_argument('--corner', default='br')
+    ap.add_argument('--app', default='')
     ap.add_argument('--crf', default='18')
     ap.add_argument('--preset', default='veryfast')
     a = ap.parse_args()
@@ -145,7 +169,7 @@ def main():
 
     t0 = time.time()
     n = 0
-    extra_boxes = detect_static_overlay(samples, W, H) if samples else []
+    extra_boxes = [app_box(a.app, W, H)] if a.app else (detect_static_overlay(samples, W, H) if samples else [])
     static_mask = np.zeros((H, W), np.uint8)
     for (a0, b0, a1, b1) in extra_boxes:
         static_mask[b0:b1, a0:a1] = 255
@@ -216,7 +240,7 @@ def main():
             frame = cv2.inpaint(frame, mask_full, 5, cv2.INPAINT_TELEA)
             enc.stdin.write(frame.tobytes())
             n += 1
-        mode = 'auto-static' if detected else 'static'
+        mode = ('app:' + a.app) if a.app else ('auto-static' if detected else 'static')
         meta = {'boxes': [list(b) for b in boxes]}
     enc.stdin.close()
     rc = enc.wait()
